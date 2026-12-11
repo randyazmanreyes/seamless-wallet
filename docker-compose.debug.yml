@@ -1,0 +1,9 @@
+# Publishes Postgres and NATS on non-default host ports for local debugging:
+#   docker compose -f docker-compose.yml -f docker-compose.debug.yml up
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:25432:5432"
+  nats:
+    ports:
+      - "127.0.0.1:24222:4222"

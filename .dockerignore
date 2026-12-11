@@ -1,0 +1,11 @@
+.git
+.github
+.env
+docs
+scripts
+*.md
+.env.*
+!.env.example
+bin/
+.DS_Store
+coverage.*

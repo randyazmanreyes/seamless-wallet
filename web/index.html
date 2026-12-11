@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seamless Wallet: live demo</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Seamless Wallet</h1>
+    <p>Double-entry ledger behind a game-provider wallet API. Every number below comes from Postgres; every feed row came through the outbox and NATS.</p>
+    <span id="stream-status" class="pill">connecting…</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Wallets</h2>
+      <form id="search" class="row" role="search">
+        <input id="search-q" type="search" placeholder="Search player id" maxlength="64" aria-label="Search player id">
+        <span id="wallet-count" class="muted"></span>
+      </form>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Player</th><th class="num">Balance</th><th></th></tr></thead>
+          <tbody id="wallets"><tr><td colspan="3">loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Concurrency test</h2>
+      <p>Fires 500 bets at one wallet at the same moment. Bets beyond the balance must be rejected, the final balance must equal start − accepted × stake, and the ledger must still balance.</p>
+      <form id="simulate">
+        <label>Wallet <input id="sim-player" list="player-list" required maxlength="64" value="alice"></label>
+        <datalist id="player-list"></datalist>
+        <label>Stake <input id="sim-stake" type="number" min="1" step="1" value="1000" required> <small>minor units (1000 = 10.00)</small></label>
+        <button type="submit" id="sim-button">Simulate 500 concurrent bets</button>
+      </form>
+      <div id="sim-result" class="result" hidden></div>
+      <div class="row">
+        <button type="button" id="topup-button" class="secondary">Top up wallet +1,000.00</button>
+        <button type="button" id="check-button" class="secondary">Run ledger check</button>
+      </div>
+      <div id="check-result" class="result" hidden></div>
+    </section>
+
+    <section class="card wide">
+      <h2>Live transaction feed <small>(server-sent events from NATS)</small></h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>#</th><th>Kind</th><th>Player</th><th>Provider</th><th class="num">Amount</th><th class="num">Balance after</th></tr></thead>
+          <tbody id="feed"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>Amounts are int64 minor units end to end. The browser turns them into decimals with string operations only, never floating-point arithmetic.</footer>
+  <script src="/app.js"></script>
+</body>
+</html>
