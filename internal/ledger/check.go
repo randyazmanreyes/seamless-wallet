@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,4 +68,46 @@ func (s *Service) Check(ctx context.Context) (CheckReport, error) {
 	r.Balanced = r.EntriesSum == 0 && r.UnbalancedTransactions == 0 && r.MismatchedBalances == 0
 	r.CheckedAt = time.Now().UTC()
 	return r, nil
+}
+
+// CheckCache serves Check results up to ttl old, and runs one check at a
+// time: a full reconciliation scans every entry, so public callers must not
+// be able to run it in a loop. A zero ttl disables caching.
+type CheckCache struct {
+	svc *Service
+	ttl time.Duration
+
+	mu     sync.Mutex
+	at     time.Time
+	report CheckReport
+}
+
+// NewCheckCache returns a cache in front of svc.Check.
+func NewCheckCache(svc *Service, ttl time.Duration) *CheckCache {
+	return &CheckCache{svc: svc, ttl: ttl}
+}
+
+// Check returns a report at most ttl old. Its CheckedAt says when the
+// check actually ran.
+func (c *CheckCache) Check(ctx context.Context) (CheckReport, error) {
+	if c.ttl <= 0 {
+		return c.svc.Check(ctx)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.at.IsZero() || time.Since(c.at) >= c.ttl {
+		report, err := c.svc.Check(ctx)
+		if err != nil {
+			return CheckReport{}, err
+		}
+		c.report, c.at = report, time.Now()
+	}
+	return c.report, nil
+}
+
+// Invalidate drops the cached report, e.g. after the data was reset.
+func (c *CheckCache) Invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at = time.Time{}
 }

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/randyazmanreyes/seamless-wallet/internal/demo"
 	"github.com/randyazmanreyes/seamless-wallet/internal/ledger"
+	"github.com/randyazmanreyes/seamless-wallet/internal/ratelimit"
 )
 
 const maxBodyBytes = 64 << 10
@@ -34,6 +36,9 @@ const (
 	codeUnsupportedMedia     ledger.Code = "unsupported_media_type"
 	codeSimulationInProgress ledger.Code = "simulation_in_progress"
 	codeInternal             ledger.Code = "internal"
+	codeDisabled             ledger.Code = "disabled_in_public_demo"
+	codeProviderNotAllowed   ledger.Code = "provider_not_allowed"
+	codeRateLimited          ledger.Code = "rate_limited"
 )
 
 var providerPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -42,13 +47,53 @@ var providerPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // required dependency makes the service unready.
 type ReadyCheck func(ctx context.Context) (checks map[string]string, err error)
 
-// Deps are the collaborators of the HTTP layer.
+// Deps are the collaborators and settings of the HTTP layer. Everything
+// after Logger is optional; the zero value is the open local setup.
 type Deps struct {
 	Ledger *ledger.Service
 	Events http.Handler
 	Ready  ReadyCheck
 	Static fs.FS
 	Logger zerolog.Logger
+
+	// Public turns on the public demo rules.
+	Public *PublicDemo
+	// ClientIP resolves the client address. Defaults to the peer address.
+	// Per-client limits key it by clientip.Key (IPv6 by /64).
+	ClientIP func(*http.Request) string
+	// MutationLimit rate limits every POST per client IP.
+	MutationLimit *ratelimit.Limiter
+	// GlobalMutationLimit rate limits all POSTs together, after the
+	// per-client limit, so requests refused per client cost nothing here.
+	GlobalMutationLimit *ratelimit.Limiter
+	// SimulateLimit additionally rate limits simulations per client IP.
+	SimulateLimit *ratelimit.Limiter
+	// GlobalSimulateLimit rate limits all simulations together.
+	GlobalSimulateLimit *ratelimit.Limiter
+	// SimulateMaxInFlight caps how many of a simulation's bets use a
+	// database connection at once. 0: no cap. In public mode simulations
+	// also use the cached ledger check.
+	SimulateMaxInFlight int
+	// CheckCacheTTL serves GET /ledger/check from a report at most this old.
+	// Ignored when CheckCache is set.
+	CheckCacheTTL time.Duration
+	// CheckCache, if set, is the shared check cache (so a reset can
+	// invalidate it). Otherwise one is built from CheckCacheTTL.
+	CheckCache *ledger.CheckCache
+	// Gate is held shared around each API request (not event streams), so
+	// a demo reset holding it exclusively runs alone.
+	Gate *sync.RWMutex
+	// AccessLogLimit, if set, caps ordinary access-log lines (5xx and
+	// sampled refusals are not counted against it).
+	AccessLogLimit *ratelimit.Limiter
+}
+
+// PublicDemo describes the public demo rules, also shown to the dashboard.
+type PublicDemo struct {
+	Provider   string `json:"provider"`
+	ResetAtUTC string `json:"reset_at_utc"`
+	MaxCredit  int64  `json:"max_credit"`
+	MaxBalance int64  `json:"max_balance"`
 }
 
 type handlers struct {
@@ -58,8 +103,14 @@ type handlers struct {
 // NewRouter builds the HTTP handler.
 func NewRouter(d Deps) http.Handler {
 	h := &handlers{Deps: d}
+	if h.ClientIP == nil {
+		h.ClientIP = peerIP
+	}
+	if h.CheckCache == nil {
+		h.CheckCache = ledger.NewCheckCache(d.Ledger, d.CheckCacheTTL)
+	}
 	r := chi.NewRouter()
-	r.Use(requestID, observe(d.Logger), middleware.Recoverer)
+	r.Use(requestID, withClientIP(h.ClientIP), observe(d.Logger, d.AccessLogLimit), middleware.Recoverer)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &ledger.Error{Code: codeNotFound, Message: "no such endpoint"})
 	})
@@ -74,23 +125,30 @@ func NewRouter(d Deps) http.Handler {
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(requireJSON)
-		r.Get("/wallets", h.listWallets)
-		r.Post("/wallets", h.createWallet)
-		r.Get("/wallets/{playerID}", h.getWallet)
-		r.Post("/wallets/{playerID}/deposit", h.cashier(ledger.KindDeposit))
-		r.Post("/wallets/{playerID}/withdraw", h.cashier(ledger.KindWithdraw))
+		r.Get("/events", d.Events.ServeHTTP) // long-lived: outside the gate
 
-		r.Route("/providers/{provider}", func(r chi.Router) {
-			r.Post("/balance", h.providerBalance)
-			r.Post("/bet", h.provider(ledger.KindBet))
-			r.Post("/win", h.provider(ledger.KindWin))
-			r.Post("/refund", h.provider(ledger.KindRefund))
-			r.Post("/rollback", h.provider(ledger.KindRollback))
+		r.Group(func(r chi.Router) {
+			// Limits first, so a refused request costs nothing. The body is
+			// read before taking the gate, so a slow upload cannot hold it.
+			r.Use(h.limitPosts, readBody, h.gate)
+			r.Get("/config", h.config)
+			r.Get("/wallets", h.listWallets)
+			r.Post("/wallets", h.createWallet)
+			r.Get("/wallets/{playerID}", h.getWallet)
+			r.Post("/wallets/{playerID}/deposit", h.cashier(ledger.KindDeposit))
+			r.Post("/wallets/{playerID}/withdraw", h.cashier(ledger.KindWithdraw))
+
+			r.Route("/providers/{provider}", func(r chi.Router) {
+				r.Post("/balance", h.providerBalance)
+				r.Post("/bet", h.provider(ledger.KindBet))
+				r.Post("/win", h.provider(ledger.KindWin))
+				r.Post("/refund", h.provider(ledger.KindRefund))
+				r.Post("/rollback", h.provider(ledger.KindRollback))
+			})
+
+			r.Get("/ledger/check", h.check)
+			r.With(h.limitSimulations).Post("/demo/simulate", h.simulate)
 		})
-
-		r.Get("/ledger/check", h.check)
-		r.Get("/events", d.Events.ServeHTTP)
-		r.Post("/demo/simulate", h.simulate)
 	})
 
 	static := http.FileServerFS(d.Static)
@@ -133,7 +191,15 @@ func (h *handlers) listWallets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"wallets": wallets, "total": total})
 }
 
+func (h *handlers) config(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, r, http.StatusOK, map[string]any{"public_demo": h.Public != nil, "public": h.Public})
+}
+
 func (h *handlers) createWallet(w http.ResponseWriter, r *http.Request) {
+	if h.Public != nil {
+		writeError(w, r, &ledger.Error{Code: codeDisabled, Message: "creating wallets is disabled in the public demo"})
+		return
+	}
 	var body struct {
 		PlayerID string `json:"player_id"`
 	}
@@ -184,7 +250,7 @@ type providerBody struct {
 
 func (h *handlers) provider(kind ledger.Kind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		provider, err := providerParam(r)
+		provider, err := h.providerParam(r)
 		if err != nil {
 			writeError(w, r, err)
 			return
@@ -207,7 +273,7 @@ func (h *handlers) provider(kind ledger.Kind) http.HandlerFunc {
 }
 
 func (h *handlers) providerBalance(w http.ResponseWriter, r *http.Request) {
-	if _, err := providerParam(r); err != nil {
+	if _, err := h.providerParam(r); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -242,8 +308,10 @@ func (h *handlers) execute(w http.ResponseWriter, r *http.Request, req ledger.Re
 	writeJSON(w, r, http.StatusOK, res)
 }
 
+// check serves the ledger check, from the cache if one is configured. The
+// cache's lock is never held while writing to a client.
 func (h *handlers) check(w http.ResponseWriter, r *http.Request) {
-	report, err := h.Ledger.Check(r.Context())
+	report, err := h.CheckCache.Check(r.Context())
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -265,7 +333,11 @@ func (h *handlers) simulate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, &ledger.Error{Code: ledger.CodeInvalidRequest, Message: "bets and stake are required"})
 		return
 	}
-	res, err := demo.Simulate(r.Context(), h.Ledger, body.PlayerID, *body.Bets, *body.Stake)
+	opts := demo.SimOptions{MaxInFlight: h.SimulateMaxInFlight}
+	if h.Public != nil {
+		opts.Check = h.CheckCache.Check
+	}
+	res, err := demo.Simulate(r.Context(), h.Ledger, body.PlayerID, *body.Bets, *body.Stake, opts)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -273,13 +345,17 @@ func (h *handlers) simulate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, res)
 }
 
-func providerParam(r *http.Request) (string, error) {
+func (h *handlers) providerParam(r *http.Request) (string, error) {
 	p := chi.URLParam(r, "provider")
 	// "cashier" is reserved for deposits and withdrawals, which share the
 	// idempotency key space with providers.
 	if !providerPattern.MatchString(p) || p == ledger.CashierScope {
 		return "", &ledger.Error{Code: ledger.CodeInvalidRequest,
 			Message: "provider must match [a-z0-9][a-z0-9-]{0,31} and not be \"cashier\""}
+	}
+	if h.Public != nil && p != h.Public.Provider {
+		return "", &ledger.Error{Code: codeProviderNotAllowed,
+			Message: fmt.Sprintf("the public demo only accepts provider %q", h.Public.Provider)}
 	}
 	return p, nil
 }
@@ -418,8 +494,12 @@ func statusFor(code ledger.Code) int {
 		return http.StatusBadRequest
 	case ledger.CodeUnknownPlayer, ledger.CodeUnknownBet:
 		return http.StatusNotFound
-	case ledger.CodeInsufficientFunds:
+	case ledger.CodeInsufficientFunds, ledger.CodeCreditLimit, ledger.CodeBalanceLimit:
 		return http.StatusUnprocessableEntity
+	case codeDisabled, codeProviderNotAllowed:
+		return http.StatusForbidden
+	case codeRateLimited:
+		return http.StatusTooManyRequests
 	case ledger.CodeIdempotencyConflict, ledger.CodeBetRolledBack, ledger.CodeBetClosed, ledger.CodePlayerExists:
 		return http.StatusConflict
 	case codeNotFound:
@@ -439,9 +519,17 @@ type errorBody struct {
 	Error *ledger.Error `json:"error"`
 }
 
+// StatusClientClosed records a request whose client went away before the
+// answer (nginx's convention). Nobody receives it.
+const StatusClientClosed = 499
+
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var le *ledger.Error
 	switch {
+	case r.Context().Err() != nil:
+		// The client gave up, so the failure is ours to ignore, not to log:
+		// aborted requests are free to send, and would flood the log.
+		w.WriteHeader(StatusClientClosed)
 	case errors.As(err, &le):
 		writeJSON(w, r, statusFor(le.Code), errorBody{Error: le})
 	case errors.Is(err, demo.ErrSimulationInProgress):
@@ -457,7 +545,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	if err := json.NewEncoder(w).Encode(v); err != nil && r.Context().Err() == nil {
 		zerolog.Ctx(r.Context()).Warn().Err(err).Msg("write response")
 	}
 }

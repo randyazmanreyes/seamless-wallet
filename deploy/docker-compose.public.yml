@@ -1,0 +1,136 @@
+# Public demo override. Use it on top of the base file:
+#
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.public.yml up -d --build
+#
+# Caddy is the only service with published ports (TCP 80/443); the app is
+# reached through it. Sized for a 1 GB instance: the memory limits total
+# 704 MB. Needs Docker Compose 2.24.4 or later (for !reset), and DOMAIN and
+# POSTGRES_PASSWORD in .env (see deploy/README.md). Paths are relative to
+# the repository root, where the base file lives.
+
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+
+services:
+  app:
+    <<: *hardening
+    ports: !reset []
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-wallet}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-wallet}?sslmode=disable
+      PUBLIC_DEMO: "true"
+      SEED_DEMO: "true"
+      # Only Caddy (fixed address below) may set X-Forwarded-For.
+      TRUSTED_PROXIES: 10.213.0.10/32
+      PUBLIC_RESET_AT: ${PUBLIC_RESET_AT:-03:00}
+      # Optional overrides from .env. Unset means empty, and the app reads
+      # an empty value as its own public default (see .env.example), so the
+      # defaults live in one place.
+      PUBLIC_MAX_CREDIT: ${PUBLIC_MAX_CREDIT:-}
+      PUBLIC_MAX_BALANCE: ${PUBLIC_MAX_BALANCE:-}
+      RATE_LIMIT: ${RATE_LIMIT:-}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-}
+      RATE_LIMIT_GLOBAL_RPS: ${RATE_LIMIT_GLOBAL_RPS:-}
+      RATE_LIMIT_GLOBAL_BURST: ${RATE_LIMIT_GLOBAL_BURST:-}
+      RATE_LIMIT_SIMULATE_INTERVAL: ${RATE_LIMIT_SIMULATE_INTERVAL:-}
+      RATE_LIMIT_SIMULATE_GLOBAL_INTERVAL: ${RATE_LIMIT_SIMULATE_GLOBAL_INTERVAL:-}
+      SIMULATE_MAX_IN_FLIGHT: ${SIMULATE_MAX_IN_FLIGHT:-}
+      LEDGER_CHECK_CACHE: ${LEDGER_CHECK_CACHE:-}
+      SSE_MAX_CLIENTS: ${SSE_MAX_CLIENTS:-}
+      SSE_MAX_PER_IP: ${SSE_MAX_PER_IP:-}
+      SSE_MAX_LIFETIME: ${SSE_MAX_LIFETIME:-}
+      SSE_WRITE_TIMEOUT: ${SSE_WRITE_TIMEOUT:-}
+      PUBLIC_RESET_DB_SIZE_MB: ${PUBLIC_RESET_DB_SIZE_MB:-}
+      PUBLIC_RESET_DB_SIZE_CHECK: ${PUBLIC_RESET_DB_SIZE_CHECK:-}
+      ACCESS_LOG_RATE: ${ACCESS_LOG_RATE:-}
+      DB_MAX_CONNS: "10"
+      # Soft Go heap target, below mem_limit so the GC works harder before
+      # the container is killed.
+      GOMEMLIMIT: 100MiB
+    mem_limit: 128m
+    # Larger than the base file's: these logs hold the "demo reset" lines.
+    # The app also caps its own access-log rate (ACCESS_LOG_RATE).
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+
+  postgres:
+    <<: *hardening
+    # The entrypoint fixes ownership and drops to the postgres user.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    tmpfs: [/var/run/postgresql, /tmp]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=30
+      # Bounds the WAL on the small disk.
+      - -c
+      - max_wal_size=256MB
+    mem_limit: 256m
+
+  nats:
+    <<: *hardening
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./deploy/nats.conf:/etc/nats/nats.conf:ro
+    mem_limit: 96m
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    <<: *hardening
+    # Caddy runs as root in its image and binds 80/443.
+    cap_add: [NET_BIND_SERVICE]
+    # TCP only: HTTP/3 is off in the Caddyfile.
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      GOMEMLIMIT: 180MiB
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    tmpfs: [/tmp]
+    networks:
+      default:
+        ipv4_address: 10.213.0.10
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Peaked at 90 MB with 200 open streams under load.
+    mem_limit: 224m
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.213.0.0/24
+          gateway: 10.213.0.1
+          # Dynamic addresses come from the upper half only, so no other
+          # container can be given Caddy's pinned 10.213.0.10.
+          ip_range: 10.213.0.128/25
+
+volumes:
+  caddy_data:
+  caddy_config:

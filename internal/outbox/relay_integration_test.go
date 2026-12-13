@@ -263,3 +263,42 @@ func drainOutbox(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// blockingPublisher holds its first Publish call until released.
+type blockingPublisher struct {
+	started, release chan struct{}
+	once             sync.Once
+}
+
+func (b *blockingPublisher) Publish(context.Context, string, string, []byte) error {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return errors.New("released")
+}
+
+// Pause waits for the batch in flight, but gives up when its context ends,
+// so a stuck broker cannot hold a demo reset forever.
+func TestPauseGivesUpWhileBatchInFlight(t *testing.T) {
+	drainOutbox(t)
+	placeBets(t, newPlayer(t, "pausing"), 1)
+	pub := &blockingPublisher{started: make(chan struct{}), release: make(chan struct{})}
+	relay := outbox.NewRelay(pool, pub, zerolog.Nop())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); relay.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	<-pub.started
+
+	short, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	ran := false
+	err := relay.Pause(short, func() error { ran = true; return nil })
+	if !errors.Is(err, context.DeadlineExceeded) || ran {
+		t.Fatalf("pause during a stuck batch: err=%v ran=%v", err, ran)
+	}
+	close(pub.release)
+	if err := relay.Pause(context.Background(), func() error { ran = true; return nil }); err != nil || !ran {
+		t.Fatalf("pause after the batch: err=%v ran=%v", err, ran)
+	}
+	drainOutbox(t)
+}

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/rs/zerolog"
@@ -32,9 +33,11 @@ import (
 )
 
 var (
-	srv   *httptest.Server
-	spans = tracetest.NewSpanRecorder()
-	seq   atomic.Int64
+	srv      *httptest.Server
+	baseDeps api.Deps // what srv was built from; other tests derive variants
+	testPool *pgxpool.Pool
+	spans    = tracetest.NewSpanRecorder()
+	seq      atomic.Int64
 )
 
 func TestMain(m *testing.M) {
@@ -82,7 +85,8 @@ func run(m *testing.M) int {
 	relay.Interval = 20 * time.Millisecond
 	go relay.Run(ctx)
 
-	srv = httptest.NewServer(api.NewRouter(api.Deps{
+	testPool = pool
+	baseDeps = api.Deps{
 		Ledger: svc,
 		Events: hub,
 		Static: web.FS,
@@ -90,7 +94,8 @@ func run(m *testing.M) int {
 		Ready: func(ctx context.Context) (map[string]string, error) {
 			return map[string]string{"postgres": "ok"}, pool.Ping(ctx)
 		},
-	}))
+	}
+	srv = httptest.NewServer(api.NewRouter(baseDeps))
 	defer srv.Close()
 	defer hub.Close()
 	return m.Run()

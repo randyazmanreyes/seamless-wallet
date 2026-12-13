@@ -4,6 +4,18 @@ A game-provider **seamless wallet** in Go, built on a **double-entry ledger** in
 
 ![CI](https://github.com/randyazmanreyes/seamless-wallet/actions/workflows/ci.yml/badge.svg)
 
+## Live demo
+
+**<https://DEMO-URL-PLACEHOLDER>**
+
+This runs in public demo mode:
+- wallet creation is off, and only `demo-provider` is accepted;
+- deposits and wins are capped;
+- POSTs and simulations are rate limited per client and site-wide;
+- the data resets every night at 03:00 UTC.
+
+Most of the API below works against it: replace `localhost:8080` with the demo URL. The exceptions are `POST /wallets` and any provider other than `demo-provider`, which get `403`, and credits over the caps, which get `422`.
+
 ## Architecture
 
 ```mermaid
@@ -48,6 +60,50 @@ Other commands:
 | `make check` | Ledger reconciliation from the CLI (`seamless-wallet check`). Exits 1 if unbalanced. |
 | `make reset` | `docker compose down -v`: wipes the demo data |
 
+### Configuration
+
+The service is configured with environment variables. The defaults keep local use open; every public protection below switches on with `PUBLIC_DEMO=true`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HTTP_ADDR` | `:8080` | Listen address |
+| `DATABASE_URL` | (required) | Postgres URL |
+| `NATS_URL` | `nats://127.0.0.1:4222` | NATS URL |
+| `LOG_LEVEL` | `info` | zerolog level |
+| `OTEL_TRACES_EXPORTER` | `none` | `none`, `stdout` or `otlp` |
+| `DB_MAX_CONNS` | `20` | Pool size (1–1000) |
+| `MIGRATE_ON_START` | `true` | Run migrations at startup |
+| `SEED_DEMO` | `false` (compose sets `true`) | Create the four demo wallets |
+| `PUBLIC_DEMO` | `false` | Public demo mode: no `POST /wallets` (403); only `demo-provider` (403 for others); credit caps; nightly reset |
+| `PUBLIC_MAX_CREDIT` | `100000` (1,000.00) | Public mode: the most one deposit or win may credit (422 `credit_limit_exceeded`) |
+| `PUBLIC_MAX_BALANCE` | `100000000` (1,000,000.00) | Public mode: the most a wallet may hold after a deposit or win (422 `balance_limit_exceeded`) |
+| `PUBLIC_RESET_AT` | `03:00` | Public mode: daily reset time, UTC |
+| `RATE_LIMIT` | same as `PUBLIC_DEMO` | Rate limiting. Clients are keyed by IPv4 address or IPv6 /64 |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `3` / `6` public, `10` / `20` otherwise | Token bucket for each client's POST requests |
+| `RATE_LIMIT_GLOBAL_RPS` / `RATE_LIMIT_GLOBAL_BURST` | `30` / `60` public, `0` (off) otherwise | Token bucket for all POST requests together. Checked after the per-client one, so requests refused per client do not spend it |
+| `RATE_LIMIT_SIMULATE_INTERVAL` | `10s` | At most one `/demo/simulate` per client per interval |
+| `RATE_LIMIT_SIMULATE_GLOBAL_INTERVAL` | `5s` public, `0` (off) otherwise | At most one `/demo/simulate` site-wide per interval |
+| `SIMULATE_MAX_IN_FLIGHT` | `4` public, `0` (off) otherwise | Database connections one simulation's bets may hold at once; all bets still contend for the one wallet |
+| `TRUSTED_PROXIES` | (empty) | Comma-separated CIDRs or IPs. `X-Forwarded-For` is used only when the direct peer is one of them; otherwise the header is ignored |
+| `LEDGER_CHECK_CACHE` | `10s` public, `0` otherwise | How long `GET /ledger/check` reuses its last result |
+| `SSE_MAX_CLIENTS` | `200` | Open event streams in total (503 above it) |
+| `SSE_MAX_PER_IP` | `5` public, `0` (off) otherwise | Open event streams per client (IPv4 address or IPv6 /64) |
+| `SSE_MAX_LIFETIME` | `15m` | A stream is closed after this long; browsers reconnect by themselves |
+| `SSE_WRITE_TIMEOUT` | `10s` | A client that stops reading is dropped after this long |
+| `PUBLIC_RESET_DB_SIZE_MB` | `1024` public, `0` (off) otherwise | Public mode: reset early when the database grows past this size. If it is still over after a reset, size resets pause for 30 minutes, doubling up to a day |
+| `PUBLIC_RESET_DB_SIZE_CHECK` | `1m` | How often the database size is checked |
+| `ACCESS_LOG_RATE` | `5` public, `0` (every request) otherwise | Access-log lines per second (burst 10×). Lines over it are counted in the next line; real server errors are always logged. Refusals (`429`, stream `503`) and requests the client gave up on (recorded as `499`, with no error line) are logged once a minute with a count in every mode |
+
+Public mode resets the data every night inside the server: API requests wait, the outbox relay pauses, the event stream is purged and dashboards are told to refetch. `seamless-wallet reset-demo` restores the seeded state from the command line, but runs in its own process without those steps. Its seed events can be missing from the JetStream stream, and open dashboards are not told to refetch (see [deploy/README.md](deploy/README.md#reset-the-demo-now)).
+
+### Running publicly
+
+[deploy/README.md](deploy/README.md) is the runbook for a small single host. It covers:
+- Caddy with automatic HTTPS and security headers in front of the app;
+- hardened containers with memory limits sized for 1 GB;
+- host prerequisites;
+- start, update, logs and rollback.
+
 Optional tracing UI: `OTEL_TRACES_EXPORTER=otlp docker compose --profile tracing up --build`, then open http://localhost:16686 (Jaeger, bound to 127.0.0.1).
 
 ## API
@@ -73,6 +129,7 @@ All amounts are **integers in minor units** (`2500` = 25.00). The following are 
 | GET | `/api/v1/ledger/check` | | Rebuild balances from entries and compare |
 | GET | `/api/v1/events` | | Server-sent event stream of committed transactions |
 | POST | `/api/v1/demo/simulate` | `player_id, bets (1–500), stake` (both required) | Concurrency demo used by the dashboard |
+| GET | `/api/v1/config` | | `{"public_demo": bool, "public": {...} or null}`, used by the dashboard |
 | GET | `/healthz`, `/readyz` | | Liveness; readiness (Postgres required, NATS reported) |
 
 Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`:
@@ -80,13 +137,15 @@ Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`:
 | Status | Codes |
 |---|---|
 | 400 | `invalid_request` |
+| 403 | `disabled_in_public_demo`, `provider_not_allowed` (public mode only) |
 | 404 | `unknown_player`, `unknown_bet`, `not_found` (no such endpoint) |
 | 405 | `method_not_allowed` |
 | 409 | `idempotency_conflict`, `bet_rolled_back`, `bet_closed`, `player_exists` |
 | 415 | `unsupported_media_type` |
-| 422 | `insufficient_funds` |
-| 429 | `simulation_in_progress` |
+| 422 | `insufficient_funds`; `credit_limit_exceeded` and `balance_limit_exceeded` (public mode only) |
+| 429 | `simulation_in_progress`; `rate_limited` (with `Retry-After`) |
 | 500 | `internal` (details are logged, never returned) |
+| 503 | `too_many_streams` (event stream caps, with `Retry-After`) |
 
 Provider rules at a glance:
 
@@ -170,7 +229,7 @@ A rollback can overtake its bet: the provider timed out waiting for the bet's an
 
 ## Test and load results
 
-**Tests** (run on 12 Dec 2026, Go 1.26.12): `go test -race -count=1 ./...` gives **55 tests and 119 including subtests: 119 passed, 0 failed, 0 skipped**. The integration tests run against real Postgres 17 and NATS 2.11 containers. Highlights:
+**Tests** (run on 13 Dec 2026, Go 1.26.12): `go test -race -count=1 ./...` gives **111 tests and 188 including subtests: 188 passed, 0 failed, 0 skipped**. The integration tests run against real Postgres 17 and NATS 2.11 containers. Highlights:
 
 | Test | Proves |
 |---|---|
@@ -189,6 +248,16 @@ A rollback can overtake its bet: the provider timed out waiting for the bet's an
 | `TestParallelRelaysPublishEachEventOnce` | 3 relays in parallel publish 61 events, each once |
 | `TestEventStreamDeliversCommittedTransactions` | A bet over HTTP arrives on the SSE stream through NATS |
 | `TestSpansPerRequestAndPerDBTransaction` | The request span has a child DB-transaction span in the same trace |
+| `TestPublicModeRejections` / `TestPublicBalanceCap` | Public mode: `POST /wallets` and other providers get `403`, over-cap deposits and wins get `422` and move no money, refunds are never capped |
+| `TestRateLimit` / `TestSimulateRateLimit` / `TestRateLimitTrustsXFFOnlyFromProxies` | `429` with `Retry-After` past the limits; a spoofed `X-Forwarded-For` is ignored unless it comes from a trusted proxy |
+| `TestGlobalPostLimit` / `TestGlobalSimulateLimit` / `TestRateLimitKeysIPv6By64` / `TestKeyCap` | Site-wide limits apply after the per-client ones, so a refused client spends none of the shared budget; IPv6 clients share a bucket per /64; at the key cap, new keys share one bucket while known clients keep theirs |
+| `TestLedgerCheckIsCached` / `TestCheckCacheInvalidate` / `TestPublicSimulateUsesCachedCheck` | `GET /ledger/check` reuses its result within the TTL; a reset drops it; a public simulation reports the cached check and says when it ran before the run |
+| `TestSimulateMaxInFlight` | A simulation's bets hold at most the configured number of connections, and the result stays exact |
+| `TestStreamCaps` / `TestStreamLifetime` / `TestStuckClientIsDropped` | Event streams over the global or per-IP cap get `503`; streams end at their lifetime; a client that stops reading is dropped |
+| `TestResetRestoresSeededState` / `TestResetUnderTraffic` / `TestResetGateHoldsRequests` | The reset restores exactly the seeded wallets, clears tombstones, purges the stream and leaves a balanced ledger, even while bets are being placed |
+| `TestSlowBodyDoesNotHoldResetGate` / `TestResetTimesOut` / `TestResetTimeoutCoversGateWait` / `TestPauseGivesUpWhileBatchInFlight` / `TestResetsDoNotOverlap` | A client trickling its body does not hold up a reset; a hung reset, or one waiting for a request or a relay batch that never ends, gives up and frees the gate; two resets never overlap |
+| `TestSizeWatchResetsOnceAndBacksOff` / `TestSizeWatchThreshold` / `TestFailedPurgeAfterCommitStillCounts` | Over the size threshold the server resets once, then backs off instead of looping if the database stays too big; a reset whose purge failed after the commit still resyncs dashboards and counts as a reset |
+| `TestRefusalsAreNotLoggedPerRequest` / `TestAccessLogBudget` / `TestAbortedRequestsStayWithinLogBudget` / `TestServerErrorsAreStillLogged` | A flood of `429`s or aborted requests leaves one log line; access lines over the budget are counted, not written; real server errors are still logged in full |
 
 **k6, a sample run** (12 Dec 2026, Apple M4 laptop with 10 cores, Docker Desktop, fresh `docker compose up`): `make k6` runs `scripts/k6/concurrent-bets.js`. It starts 1,000 VUs, each placing one bet of 150 on the **same** wallet (funded with 100,000) and then retrying the same `tx_id`. Latency varies from run to run and machine to machine; the balance and ledger results must not.
 
@@ -207,24 +276,27 @@ Exactly `floor(100000 / 150) = 666` bets succeeded, the final balance is exactly
 ## Project layout
 
 ```
-cmd/seamless-wallet/   main: serve, check (ledger reconciliation), healthcheck
+cmd/seamless-wallet/   main: serve, check (ledger reconciliation), reset-demo, healthcheck; env config
 internal/ledger/       double-entry posting, idempotency, provider rules, ledger check
 internal/api/          chi router, handlers, error mapping, tracing and logging middleware
 internal/outbox/       outbox relay and JetStream publisher
 internal/feed/         SSE hub fed from NATS
 internal/telemetry/    zerolog and OpenTelemetry setup
-internal/demo/         demo wallet seeding and the concurrent-bets simulation
+internal/demo/         demo wallet seeding, the concurrent-bets simulation, nightly reset
+internal/clientip/     client IP from X-Forwarded-For, only behind trusted proxies
+internal/ratelimit/    per-key token bucket that forgets idle keys
 internal/db/           pgx pool and embedded migrations runner
 internal/testenv/      testcontainers helpers (Postgres, NATS)
 migrations/            SQL schema (embedded into the binary)
 web/                   dashboard: plain HTML/JS/CSS, embedded, no build step
 scripts/k6/            load test
+deploy/                public stack: compose override, Caddyfile, NATS limits, runbook
 docs/                  feature notes
 ```
 
 ## Not included (on purpose)
 
-This is a focused demo, not a product. There is no provider request signing or authentication, no multi-currency or FX, no admin back office, no real payment providers and no Kubernetes. In production, provider callbacks would be authenticated, for example with an HMAC signature per provider, and the public demo endpoints would be rate limited.
+This is a focused demo, not a product. There is no provider request signing or authentication, no multi-currency or FX, no admin back office, no real payment providers and no Kubernetes. In production, provider callbacks would be authenticated, for example with an HMAC signature per provider. The public demo limits the damage an anonymous visitor can do with rate limits, caps and a nightly reset, but it is not authentication.
 
 ## License
 

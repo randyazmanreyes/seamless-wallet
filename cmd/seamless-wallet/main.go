@@ -5,6 +5,7 @@
 //	seamless-wallet [serve]     run the HTTP service (default)
 //	seamless-wallet check       reconcile the ledger; exit 1 if unbalanced
 //	seamless-wallet healthcheck probe /readyz (for container health checks)
+//	seamless-wallet reset-demo  wipe the ledger and re-seed the demo wallets
 package main
 
 import (
@@ -16,7 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,11 +25,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/randyazmanreyes/seamless-wallet/internal/api"
+	"github.com/randyazmanreyes/seamless-wallet/internal/clientip"
 	"github.com/randyazmanreyes/seamless-wallet/internal/db"
 	"github.com/randyazmanreyes/seamless-wallet/internal/demo"
 	"github.com/randyazmanreyes/seamless-wallet/internal/feed"
 	"github.com/randyazmanreyes/seamless-wallet/internal/ledger"
 	"github.com/randyazmanreyes/seamless-wallet/internal/outbox"
+	"github.com/randyazmanreyes/seamless-wallet/internal/ratelimit"
 	"github.com/randyazmanreyes/seamless-wallet/internal/telemetry"
 	"github.com/randyazmanreyes/seamless-wallet/web"
 )
@@ -48,49 +51,15 @@ func main() {
 		err = check()
 	case "healthcheck":
 		err = healthcheck()
+	case "reset-demo":
+		err = resetDemo()
 	default:
-		err = fmt.Errorf("unknown command %q (want serve, check or healthcheck)", cmd)
+		err = fmt.Errorf("unknown command %q (want serve, check, healthcheck or reset-demo)", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-}
-
-type config struct {
-	httpAddr       string
-	databaseURL    string
-	natsURL        string
-	logLevel       string
-	tracesExporter string
-	dbMaxConns     int32
-	migrate        bool
-	seed           bool
-}
-
-func loadConfig() (config, error) {
-	cfg := config{
-		httpAddr:       env("HTTP_ADDR", ":8080"),
-		databaseURL:    os.Getenv("DATABASE_URL"),
-		natsURL:        env("NATS_URL", nats.DefaultURL),
-		logLevel:       env("LOG_LEVEL", "info"),
-		tracesExporter: env("OTEL_TRACES_EXPORTER", "none"),
-	}
-	if cfg.databaseURL == "" {
-		return config{}, errors.New("DATABASE_URL is required")
-	}
-	maxConns, err := strconv.ParseInt(env("DB_MAX_CONNS", "20"), 10, 32)
-	if err != nil {
-		return config{}, fmt.Errorf("DB_MAX_CONNS: %w", err)
-	}
-	cfg.dbMaxConns = int32(maxConns)
-	if cfg.migrate, err = strconv.ParseBool(env("MIGRATE_ON_START", "true")); err != nil {
-		return config{}, fmt.Errorf("MIGRATE_ON_START: %w", err)
-	}
-	if cfg.seed, err = strconv.ParseBool(env("SEED_DEMO", "false")); err != nil {
-		return config{}, fmt.Errorf("SEED_DEMO: %w", err)
-	}
-	return cfg, nil
 }
 
 func env(key, fallback string) string {
@@ -101,7 +70,7 @@ func env(key, fallback string) string {
 }
 
 func serve() error {
-	cfg, err := loadConfig()
+	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -141,6 +110,9 @@ func serve() error {
 	if err != nil {
 		return err
 	}
+	if cfg.publicDemo {
+		svc.SetLimits(ledger.Limits{MaxCredit: cfg.maxCredit, MaxBalance: cfg.maxBalance})
+	}
 	if cfg.seed {
 		if err := demo.Seed(ctx, svc); err != nil {
 			return err
@@ -172,23 +144,40 @@ func serve() error {
 		return fmt.Errorf("jetstream: %w", err)
 	}
 
+	ips, err := clientip.New(cfg.trustedProxies)
+	if err != nil {
+		return fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
+
 	hub := feed.NewHub()
+	hub.SetLimits(feed.Limits{
+		MaxClients:   cfg.sseMaxClients,
+		MaxPerKey:    cfg.sseMaxPerIP,
+		MaxLifetime:  cfg.sseMaxLifetime,
+		WriteTimeout: cfg.sseWriteTimeout,
+		ClientKey:    func(r *http.Request) string { return clientip.Key(ips.IP(r)) },
+	})
 	if _, err := nc.Subscribe(ledger.SubjectPrefix+">", func(m *nats.Msg) { hub.Broadcast(m.Data) }); err != nil {
 		return fmt.Errorf("subscribe to events: %w", err)
 	}
 
-	relay := outbox.NewRelay(pool, outbox.NewJetStreamPublisher(js), log)
+	publisher := outbox.NewJetStreamPublisher(js)
+	relay := outbox.NewRelay(pool, publisher, log)
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
 		relay.Run(ctx)
 	}()
 
-	router := api.NewRouter(api.Deps{
-		Ledger: svc,
-		Events: hub,
-		Static: web.FS,
-		Logger: log,
+	checks := ledger.NewCheckCache(svc, cfg.checkCacheTTL)
+	deps := api.Deps{
+		Ledger:        svc,
+		CheckCache:    checks,
+		Events:        hub,
+		Static:        web.FS,
+		Logger:        log,
+		ClientIP:      ips.IP,
+		CheckCacheTTL: cfg.checkCacheTTL,
 		Ready: func(ctx context.Context) (map[string]string, error) {
 			checks := map[string]string{"postgres": "ok", "nats": "ok"}
 			if !nc.IsConnected() {
@@ -201,13 +190,60 @@ func serve() error {
 			}
 			return checks, nil
 		},
-	})
+	}
+	if cfg.rateLimit {
+		deps.MutationLimit = ratelimit.New(cfg.rateLimitRPS, cfg.rateLimitBurst)
+		deps.SimulateLimit = ratelimit.New(1/cfg.simulateInterval.Seconds(), 1)
+		if cfg.globalRPS > 0 {
+			deps.GlobalMutationLimit = ratelimit.New(float64(cfg.globalRPS), cfg.globalBurst)
+		}
+		if cfg.globalSimulateInterval > 0 {
+			deps.GlobalSimulateLimit = ratelimit.New(1/cfg.globalSimulateInterval.Seconds(), 1)
+		}
+	}
+	deps.SimulateMaxInFlight = cfg.simulateMaxInFlight
+	if cfg.accessLogRate > 0 {
+		deps.AccessLogLimit = ratelimit.New(float64(cfg.accessLogRate), 10*cfg.accessLogRate)
+	}
+	if cfg.publicDemo {
+		gate := &sync.RWMutex{}
+		deps.Gate = gate
+		deps.Public = &api.PublicDemo{
+			Provider:   demo.Provider,
+			ResetAtUTC: cfg.resetAt,
+			MaxCredit:  cfg.maxCredit,
+			MaxBalance: cfg.maxBalance,
+		}
+		resetter := &demo.Resetter{
+			Ledger: svc, Log: log, Gate: gate,
+			Pause: relay.Pause, Purge: publisher.Purge, After: hub.ResyncAll,
+			Invalidate: checks.Invalidate, Timeout: 2 * time.Minute,
+		}
+		go resetter.RunDaily(ctx, cfg.resetHour, cfg.resetMinute)
+		if cfg.resetDBSize > 0 {
+			go resetter.WatchSize(ctx, demo.SizeWatch{
+				Interval:   cfg.resetDBSizeCheck,
+				Threshold:  cfg.resetDBSize,
+				Size:       svc.DatabaseSize,
+				Backoff:    30 * time.Minute,
+				MaxBackoff: 24 * time.Hour,
+			})
+		}
+	}
+	log.Info().Bool("public_demo", cfg.publicDemo).Bool("rate_limit", cfg.rateLimit).
+		Int("global_rps", cfg.globalRPS).Dur("global_simulate_interval", cfg.globalSimulateInterval).
+		Int("simulate_max_in_flight", cfg.simulateMaxInFlight).Int64("reset_db_size_bytes", cfg.resetDBSize).
+		Dur("ledger_check_cache", cfg.checkCacheTTL).Int("access_log_rate", cfg.accessLogRate).Msg("configuration")
+	for _, w := range cfg.publicWarnings() {
+		log.Warn().Msg("public demo: " + w)
+	}
+	router := api.NewRouter(deps)
 
 	srv := &http.Server{
 		Addr:              cfg.httpAddr,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
+		ReadTimeout:       10 * time.Second, // bodies are at most 64 KB
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		// No WriteTimeout: the event stream is long-lived.
@@ -240,7 +276,7 @@ func serve() error {
 }
 
 func check() error {
-	cfg, err := loadConfig()
+	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -291,4 +327,41 @@ func healthcheck() error {
 		return fmt.Errorf("readyz returned %s", resp.Status)
 	}
 	return nil
+}
+
+// resetDemo resets a demo database from the command line. While the server
+// runs, prefer its own nightly reset, which also holds back API requests
+// and pauses the outbox relay; this command relies on the reset's single
+// database transaction (and retries if it deadlocks with live traffic).
+func resetDemo() error {
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	log, err := telemetry.NewLogger(os.Stdout, cfg.logLevel, serviceName)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := db.Connect(ctx, cfg.databaseURL, 2)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	svc, err := ledger.NewService(ctx, pool)
+	if err != nil {
+		return err
+	}
+	nc, err := nats.Connect(cfg.natsURL, nats.Name(serviceName+"-reset"), nats.Timeout(3*time.Second))
+	if err != nil {
+		return fmt.Errorf("connect nats (needed to purge the event stream): %w", err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("jetstream: %w", err)
+	}
+	r := &demo.Resetter{Ledger: svc, Log: log, Purge: outbox.NewJetStreamPublisher(js).Purge}
+	return r.Reset(ctx)
 }

@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -63,5 +64,22 @@ func (p *JetStreamPublisher) ensureStream(ctx context.Context) error {
 		return fmt.Errorf("ensure stream %s: %w", StreamName, err)
 	}
 	p.ready = true
+	return nil
+}
+
+// Purge deletes every stored event. A missing stream is already empty.
+func (p *JetStreamPublisher) Purge(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stream, err := p.js.Stream(ctx, StreamName)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("find stream %s: %w", StreamName, err)
+	}
+	if err := stream.Purge(ctx); err != nil {
+		return fmt.Errorf("purge stream %s: %w", StreamName, err)
+	}
 	return nil
 }

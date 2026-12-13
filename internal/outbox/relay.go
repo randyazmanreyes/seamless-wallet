@@ -23,6 +23,9 @@ type Publisher interface {
 
 // Relay moves outbox rows to a Publisher.
 type Relay struct {
+	// busy holds a token while a batch is in flight, so Pause can wait for
+	// it, and give up when its context ends.
+	busy      chan struct{}
 	pool      *pgxpool.Pool
 	pub       Publisher
 	log       zerolog.Logger
@@ -35,6 +38,7 @@ type Relay struct {
 // NewRelay returns a Relay with defaults suited to the demo.
 func NewRelay(pool *pgxpool.Pool, pub Publisher, log zerolog.Logger) *Relay {
 	return &Relay{
+		busy:       make(chan struct{}, 1),
 		pool:       pool,
 		pub:        pub,
 		log:        log.With().Str("component", "outbox").Logger(),
@@ -49,7 +53,13 @@ func (r *Relay) Run(ctx context.Context) {
 	wait := r.Interval
 	failing := false
 	for {
+		select {
+		case r.busy <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		n, err := r.PublishBatch(ctx)
+		<-r.busy
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -76,6 +86,19 @@ func (r *Relay) Run(ctx context.Context) {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// Pause runs fn with publishing stopped: after any batch in flight, and
+// before the next one. If ctx ends while it waits for the batch, it
+// returns ctx's error without running fn.
+func (r *Relay) Pause(ctx context.Context, fn func() error) error {
+	select {
+	case r.busy <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-r.busy }()
+	return fn()
 }
 
 // PublishBatch publishes up to BatchSize pending events in id order and

@@ -3,6 +3,7 @@ package feed
 import (
 	"bufio"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +21,7 @@ func TestFrameSplitsLines(t *testing.T) {
 
 func TestBroadcastNeverBlocksOnSlowClient(t *testing.T) {
 	h := NewHub()
-	_, unsubscribe := h.subscribe() // never reads
+	_, unsubscribe, _ := h.subscribe("") // never reads
 	defer unsubscribe()
 
 	done := make(chan struct{})
@@ -65,7 +66,7 @@ func TestServeHTTPStreamsAndStopsOnClose(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if line = strings.TrimSpace(line); line != "" {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "retry:") {
 			got = append(got, line)
 		}
 	}
@@ -125,7 +126,7 @@ func TestStreamOutlivesServerReadTimeout(t *testing.T) {
 
 func TestSlowClientIsToldToResync(t *testing.T) {
 	h := NewHub()
-	c, unsubscribe := h.subscribe()
+	c, unsubscribe, _ := h.subscribe("")
 	defer unsubscribe()
 	for range clientBuffer + 10 { // overflow the client's buffer
 		h.Broadcast([]byte(`{"tx_id":"old"}`))
@@ -147,5 +148,126 @@ func TestSlowClientIsToldToResync(t *testing.T) {
 	}
 	if strings.Contains(after, "event: transaction") {
 		t.Fatal("stale events were sent after the resync")
+	}
+}
+
+func openStream(t *testing.T, ctx context.Context, url string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func waitClients(t *testing.T, h *Hub, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); h.Clients() != want; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("clients = %d, want %d", h.Clients(), want)
+		}
+	}
+}
+
+func TestStreamCaps(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := NewHub()
+	h.SetLimits(Limits{MaxClients: 3, MaxPerKey: 2, ClientKey: func(r *http.Request) string {
+		return r.Header.Get("X-Test-Client")
+	}})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	defer h.Close() // ends the open streams so srv.Close can return
+
+	// open starts a stream and returns its status, Retry-After and, for a
+	// refusal, the first line of the body. Accepted streams stay open.
+	open := func(client string) (status int, retryAfter, body string) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Test-Client", client)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			return resp.StatusCode, "", ""
+		}
+		defer func() { _ = resp.Body.Close() }()
+		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+		return resp.StatusCode, resp.Header.Get("Retry-After"), line
+	}
+
+	for range 2 {
+		if s, _, _ := open("a"); s != http.StatusOK {
+			t.Fatalf("a: %d", s)
+		}
+	}
+	s, retry, body := open("a")
+	if s != http.StatusServiceUnavailable || retry == "" {
+		t.Fatalf("third stream for one client: %d", s)
+	}
+	if !strings.Contains(body, `"too_many_streams"`) {
+		t.Fatalf("body %q", body)
+	}
+	if s, _, _ := open("b"); s != http.StatusOK {
+		t.Fatalf("b: %d", s)
+	}
+	if s, _, _ := open("c"); s != http.StatusServiceUnavailable {
+		t.Fatalf("over the global cap: %d", s)
+	}
+	waitClients(t, h, 3)
+}
+
+func TestStreamLifetime(t *testing.T) {
+	h := NewHub()
+	defer h.Close()
+	h.SetLimits(Limits{MaxLifetime: 300 * time.Millisecond})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp := openStream(t, ctx, srv.URL)
+	defer func() { _ = resp.Body.Close() }()
+	start := time.Now()
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("stream did not end cleanly: %v", err)
+	}
+	if took := time.Since(start); took < 250*time.Millisecond || took > 3*time.Second {
+		t.Fatalf("stream lasted %v, want about 300ms", took)
+	}
+	waitClients(t, h, 0)
+}
+
+// A client that stops reading must not hold its stream forever.
+func TestStuckClientIsDropped(t *testing.T) {
+	h := NewHub()
+	defer h.Close()
+	h.SetLimits(Limits{WriteTimeout: 200 * time.Millisecond})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resp := openStream(t, ctx, srv.URL) // never read
+	defer func() { _ = resp.Body.Close() }()
+	waitClients(t, h, 1)
+
+	big := []byte(strings.Repeat("x", 64<<10))
+	deadline := time.Now().Add(20 * time.Second)
+	for h.Clients() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("stuck client still connected")
+		}
+		h.Broadcast(big)
+		time.Sleep(time.Millisecond)
 	}
 }

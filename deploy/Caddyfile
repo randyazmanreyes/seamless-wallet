@@ -1,0 +1,103 @@
+# Public entry point. DOMAIN comes from the environment; "localhost" makes
+# Caddy use its own local CA, which is handy for testing.
+{
+	# Nothing uses the admin API; one less listener.
+	# (So "caddy reload" is unavailable: restart the container instead.)
+	admin off
+	# The container is read-only; never try to install the local CA.
+	skip_install_trust
+
+	servers {
+		# No HTTP/3: only TCP 80 and 443 are published and open.
+		protocols h1 h2
+		# Slow clients cannot hold connections open. No write timeout:
+		# event streams are long-lived.
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+
+	# The proxy warns once per aborted client request ("aborting with
+	# incomplete response"), which anyone can trigger in a loop. Its
+	# messages are sampled: the first 5 of each kind per minute, then one
+	# in 1000. Failed upstream connections are also logged, unsampled, by
+	# the access and error logs.
+	log default {
+		exclude http.handlers.reverse_proxy
+	}
+	log proxy {
+		include http.handlers.reverse_proxy
+		sampling {
+			interval 60000000000 # nanoseconds: one minute
+			first 5
+			thereafter 1000
+		}
+	}
+}
+
+(security_headers) {
+	# Set at once, so Caddy's own error answers carry them too.
+	header {
+		Content-Security-Policy "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+	}
+	# Deletions are always deferred to the response, so they get their own
+	# block. Via is added by the proxy.
+	header {
+		-Server
+		-Via
+	}
+}
+
+# Our own redirect instead of the automatic one, so it has no Server
+# header either. ACME HTTP challenges are still answered.
+http://{$DOMAIN} {
+	header -Server
+	redir https://{host}{uri} 308
+}
+
+# Any other host name (or a bare IP address): close the connection without
+# an answer.
+http://, https:// {
+	abort
+}
+
+{$DOMAIN} {
+	import security_headers
+
+	# Caddy replaces any X-Forwarded-For sent by the client with the real
+	# peer address; the app trusts the header only from Caddy's address.
+	reverse_proxy app:8080 {
+		# Pass server-sent events through immediately.
+		flush_interval -1
+		transport http {
+			# Reuse connections to the app instead of opening one per
+			# request: with the default pool, connections beyond it are
+			# closed after each request and pile up in TIME_WAIT until no
+			# local port is left. Idle ones are dropped well before the
+			# app's 60 s idle timeout, so Caddy never sends a request on a
+			# connection the app is closing (a 502 for a POST).
+			keepalive 30s
+			keepalive_idle_conns 512
+			keepalive_idle_conns_per_host 512
+		}
+	}
+
+	# Errors Caddy answers itself (e.g. 502 while the app restarts) get the
+	# same headers and no Server header.
+	handle_errors {
+		import security_headers
+		respond "{err.status_code} {err.status_text}"
+	}
+
+	# Access log at ERROR level: only 5xx answers are logged, so a flood of
+	# 4xx cannot rotate useful lines away. Caddy's own errors (certificates,
+	# failed upstream connections) are logged regardless.
+	log {
+		level ERROR
+	}
+}

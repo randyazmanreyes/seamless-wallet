@@ -15,6 +15,8 @@ const (
 	CodeBetClosed           Code = "bet_closed"
 	CodeIdempotencyConflict Code = "idempotency_conflict"
 	CodePlayerExists        Code = "player_exists"
+	CodeCreditLimit         Code = "credit_limit_exceeded" //nolint:gosec // G101: an error code, not a credential
+	CodeBalanceLimit        Code = "balance_limit_exceeded"
 )
 
 // Error is a business rejection: the request was understood and refused.

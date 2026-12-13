@@ -37,6 +37,29 @@ type Service struct {
 	tracer    trace.Tracer
 	houseID   int64
 	cashierID int64
+	limits    Limits
+}
+
+// Limits cap credits for a public demo. Zero means no limit.
+type Limits struct {
+	// MaxCredit caps the amount of one deposit or win.
+	MaxCredit int64
+	// MaxBalance caps a wallet's balance after a deposit or win. Refunds
+	// and rollbacks only return a player's own stake and are never capped.
+	MaxBalance int64
+}
+
+// SetLimits sets credit limits. Call it before serving traffic.
+func (s *Service) SetLimits(l Limits) { s.limits = l }
+
+func (s *Service) checkCredit(w wallet, amount int64) *Error {
+	if s.limits.MaxCredit > 0 && amount > s.limits.MaxCredit {
+		return reject(CodeCreditLimit, "a single deposit or win may be at most %d in this demo", s.limits.MaxCredit)
+	}
+	if s.limits.MaxBalance > 0 && w.balance+amount > s.limits.MaxBalance {
+		return reject(CodeBalanceLimit, "a wallet may hold at most %d in this demo", s.limits.MaxBalance)
+	}
+	return nil
 }
 
 // NewService loads the system account ids and returns a ready Service.
@@ -214,6 +237,9 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, req Request) (Result, *E
 
 	switch req.Kind {
 	case KindDeposit:
+		if rejected := s.checkCredit(w, req.Amount); rejected != nil && !req.seed {
+			return Result{}, rejected, nil
+		}
 		res, err := s.post(ctx, tx, w, req, req.Amount, s.cashierID, nil)
 		return res, nil, err
 
@@ -284,6 +310,8 @@ func (s *Service) apply(ctx context.Context, tx pgx.Tx, req Request) (Result, *E
 		amount := req.Amount
 		if req.Kind != KindWin {
 			amount = betAmount
+		} else if rejected := s.checkCredit(w, amount); rejected != nil {
+			return Result{}, rejected, nil
 		}
 		res, err := s.post(ctx, tx, w, req, amount, s.houseID, &betID)
 		if err != nil {

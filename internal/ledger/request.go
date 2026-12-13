@@ -46,6 +46,10 @@ type Request struct {
 	Amount   int64
 	RoundID  string
 	BetTxID  string
+
+	// seed marks the service's own seeding deposits, which are exempt from
+	// the public demo's credit limits.
+	seed bool
 }
 
 // Validate checks the request shape. It does not touch the database.

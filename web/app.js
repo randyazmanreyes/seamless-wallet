@@ -120,32 +120,57 @@ function onTransaction(ev) {
   }
 }
 
+// The browser retries a dropped stream by itself, but gives up for good
+// after a non-200 answer such as 503 when all stream slots are taken.
+// Then we reopen it ourselves, backing off with jitter so many tabs do not
+// come back in lockstep.
+const RETRY_MIN_MS = 2000;
+const RETRY_MAX_MS = 60000;
+let source = null;
+let retryTimer = null;
+let retryDelay = RETRY_MIN_MS;
+let dropped = false;
+
 function connect() {
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  if (source) source.close();
   const status = document.getElementById("stream-status");
-  const source = new EventSource("/api/v1/events");
-  let dropped = false;
-  source.onopen = () => {
+  const es = new EventSource("/api/v1/events");
+  source = es;
+  es.onopen = () => {
+    if (es !== source) return;
     status.textContent = "live";
     status.className = "pill ok";
+    retryDelay = RETRY_MIN_MS;
     if (dropped) resync(); // events were missed while disconnected
     dropped = false;
   };
-  source.onerror = () => {
+  es.onerror = () => {
+    if (es !== source) return;
     dropped = true;
     status.textContent = "reconnecting…";
     status.className = "pill warn";
+    if (es.readyState === EventSource.CLOSED && !retryTimer) {
+      const delay = retryDelay / 2 + Math.random() * (retryDelay / 2);
+      retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+      retryTimer = setTimeout(connect, delay);
+    }
   };
-  source.addEventListener("transaction", (e) => onTransaction(JSON.parse(e.data)));
+  es.addEventListener("transaction", (e) => onTransaction(JSON.parse(e.data)));
   // The server says this browser fell behind and missed events.
-  source.addEventListener("resync", resync);
+  es.addEventListener("resync", resync);
 }
 
-function showCheck(target, report) {
+// The public demo may answer with a cached check, so always say when it ran.
+function showCheck(target, report, beforeRun = false) {
   target.hidden = false;
+  const when = new Date(report.checked_at).toLocaleTimeString();
   target.replaceChildren(
     el("strong", report.balanced ? "ledger check: balanced ✓" : "ledger check: NOT balanced ✗", report.balanced ? "ok" : "bad"),
     el("span", ` ${report.transactions} transactions, ${report.entries} entries, entries sum ${report.entries_sum}, ` +
-      `${report.unbalanced_transactions} unbalanced, ${report.mismatched_balances} mismatched balances`),
+      `${report.unbalanced_transactions} unbalanced, ${report.mismatched_balances} mismatched balances; ` +
+      (beforeRun ? `cached check from ${when}, before this run` : `checked at ${when}`)),
   );
 }
 
@@ -182,7 +207,7 @@ document.getElementById("simulate").addEventListener("submit", async (e) => {
     );
     const check = el("div");
     out.append(check);
-    showCheck(check, r.ledger);
+    showCheck(check, r.ledger, r.ledger_before_run);
     await loadWallets();
   } catch (err) {
     out.textContent = `error: ${err.message}`;
@@ -221,5 +246,15 @@ document.getElementById("check-button").addEventListener("click", async () => {
   }
 });
 
+async function loadConfig() {
+  const cfg = await api("/api/v1/config");
+  if (!cfg.public_demo) return;
+  const note = document.getElementById("public-note");
+  note.textContent = `Public demo: data resets daily at ${cfg.public.reset_at_utc} UTC`;
+  note.hidden = false;
+  topup.title = `Deposits are capped at ${money(cfg.public.max_credit)}, wallets at ${money(cfg.public.max_balance)}`;
+}
+
+loadConfig().catch(console.error);
 loadWallets().catch(console.error);
 connect();

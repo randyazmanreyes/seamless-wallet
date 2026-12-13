@@ -27,38 +27,17 @@ var ErrSimulationInProgress = errors.New("another simulation is in progress")
 
 var running sync.Mutex
 
-var seedWallets = []struct {
-	playerID string
-	funds    int64
-}{
-	{"alice", 250_000},
-	{"bob", 100_000},
-	{"carol", 50_000},
-	{"dave", 10_000},
+// SeedWallets are the demo wallets and their starting balances.
+var SeedWallets = []ledger.SeedWallet{
+	{PlayerID: "alice", Funds: 250_000},
+	{PlayerID: "bob", Funds: 100_000},
+	{PlayerID: "carol", Funds: 50_000},
+	{PlayerID: "dave", Funds: 10_000},
 }
 
-// Seed creates the demo wallets and funds them. Funding uses fixed tx ids,
-// so running it on every start deposits only once.
+// Seed creates and funds the demo wallets; safe to run on every start.
 func Seed(ctx context.Context, svc *ledger.Service) error {
-	for _, sw := range seedWallets {
-		_, err := svc.CreateWallet(ctx, sw.playerID)
-		var le *ledger.Error
-		exists := errors.As(err, &le) && le.Code == ledger.CodePlayerExists
-		if err != nil && !exists {
-			return fmt.Errorf("create wallet %s: %w", sw.playerID, err)
-		}
-		_, err = svc.Execute(ctx, ledger.Request{
-			Provider: ledger.CashierScope,
-			TxID:     "seed-" + sw.playerID,
-			PlayerID: sw.playerID,
-			Kind:     ledger.KindDeposit,
-			Amount:   sw.funds,
-		})
-		if err != nil {
-			return fmt.Errorf("fund wallet %s: %w", sw.playerID, err)
-		}
-	}
-	return nil
+	return svc.Seed(ctx, SeedWallets)
 }
 
 // SimulationResult reports one simulation run.
@@ -81,6 +60,21 @@ type SimulationResult struct {
 	BalanceMatches bool               `json:"balance_matches"`
 	ElapsedMS      int64              `json:"elapsed_ms"`
 	Ledger         ledger.CheckReport `json:"ledger"`
+	// LedgerBeforeRun is true when Ledger is a cached report taken before
+	// this run started, so it does not cover the run's own bets.
+	LedgerBeforeRun bool `json:"ledger_before_run"`
+}
+
+// SimOptions adapt a simulation to a shared database.
+type SimOptions struct {
+	// Check produces the ledger report in the result; svc.Check if nil.
+	// The public demo passes its cached check, so simulations cannot be
+	// used to run full reconciliations back to back.
+	Check func(context.Context) (ledger.CheckReport, error)
+	// MaxInFlight caps how many bets hold a database connection at once,
+	// so a run cannot take the whole pool from other visitors. All bets
+	// still start together and contend for the one wallet. 0: no cap.
+	MaxInFlight int
 }
 
 // Simulate fires bets concurrent bets of stake on one wallet. It then reads
@@ -89,7 +83,7 @@ type SimulationResult struct {
 // balanced. Reading its own entries keeps the result exact even when other
 // traffic hits the same wallet during the run; that traffic is reported
 // separately. Only one simulation runs at a time.
-func Simulate(ctx context.Context, svc *ledger.Service, playerID string, bets int, stake int64) (SimulationResult, error) {
+func Simulate(ctx context.Context, svc *ledger.Service, playerID string, bets int, stake int64, opts SimOptions) (SimulationResult, error) {
 	if bets < 1 || bets > MaxSimulatedBets {
 		return SimulationResult{}, &ledger.Error{Code: ledger.CodeInvalidRequest,
 			Message: fmt.Sprintf("bets must be an integer between 1 and %d", MaxSimulatedBets)}
@@ -118,13 +112,21 @@ func Simulate(ctx context.Context, svc *ledger.Service, playerID string, bets in
 		release = make(chan struct{})
 		lastErr error
 		txIDs   []int64
+		slots   chan struct{}
 	)
+	if opts.MaxInFlight > 0 {
+		slots = make(chan struct{}, opts.MaxInFlight)
+	}
 	began := time.Now()
 	for i := range bets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-release // release all bets at once for maximum contention
+			if slots != nil {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+			}
 			placed, err := svc.Execute(ctx, ledger.Request{
 				Provider: Provider,
 				TxID:     fmt.Sprintf("sim-%s-%d", runID, i),
@@ -168,9 +170,14 @@ func Simulate(ctx context.Context, svc *ledger.Service, playerID string, bets in
 	res.ExpectedRunDelta = -int64(res.Accepted) * stake
 	res.OtherTraffic = res.EndBalance - res.StartBalance - res.RunDelta
 	res.BalanceMatches = count == int64(res.Accepted) && res.RunDelta == res.ExpectedRunDelta
-	if res.Ledger, err = svc.Check(ctx); err != nil {
+	check := opts.Check
+	if check == nil {
+		check = svc.Check
+	}
+	if res.Ledger, err = check(ctx); err != nil {
 		return SimulationResult{}, err
 	}
+	res.LedgerBeforeRun = res.Ledger.CheckedAt.Before(began)
 	return res, nil
 }
 
